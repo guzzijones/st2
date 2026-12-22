@@ -410,12 +410,12 @@ logging = /etc/st2/logging.timersengine.conf
 webui_base_url = https://localhost
 
 [workflow_engine]
-# Maximum number of messages each workflow engine process works on at the same time. Additional messages stay in the message bus until a running one completes.
-concurrency = 1
 # On leader engine startup, resume workflows that were paused by prior all engines complete shutdown. Off by default.
 bootstrap_enabled = False
 # When bootstrap_enabled is set, only resume workflows whose LiveAction.start_timestamp is within this many days. Prevents accidentally resuming ancient paused workflows on engine startup.
 bootstrap_lookback_days = 1
+# Maximum number of messages each workflow engine process works on at the same time. Additional messages stay in the message bus until a running one completes.
+concurrency = 1
 # Default concurrency applied to with-items tasks that do not specify their own concurrency. This bounds how many item action executions the engine dispatches per pass while holding the per-workflow coordination lock, instead of dispatching every item at once. Tasks that set concurrency in the workflow definition are left untouched. A value of zero disables this and preserves unbounded (spec-defined only) behavior. This is disabled by default.
 default_with_items_concurrency = 0
 # How long to wait for process (in seconds) to exit after receiving shutdown signal.
