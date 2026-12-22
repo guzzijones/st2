@@ -18,6 +18,11 @@
 # has already checked that the build has succeeded.
 # If we're on Travis, then we need to manually check that the build succeeded.
 if [[ "${USER}" == "runner" || ${TRAVIS_TEST_RESULT} -eq 0 ]]; then
+    if [[ -z "${CODECOV_TOKEN:-}" ]]; then
+        echo "CODECOV_TOKEN is not set, skipping coverage upload"
+        exit 0
+    fi
+
     # 1. Install codecov dependencies
     pip install -U pip
     pip install coverage
