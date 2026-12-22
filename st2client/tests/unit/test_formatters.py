@@ -277,9 +277,22 @@ class TestExecutionResultFormatter(unittest.TestCase):
         self.assertEqual(self.shell.run(argv), 0)
         content = self._get_output()
 
-        self.assertEqual(
-            content, FIXTURES["results"]["execution_result_has_carriage_return_py3.txt"]
+        # Newer wcwidth versions wrap the quoted path onto the next line before
+        # the quote rather than breaking after '/'. Normalize that wrap so the
+        # test checks carriage-return stripping across wcwidth versions.
+        expected = FIXTURES["results"]["execution_result_has_carriage_return_py3.txt"]
+        old_wrap = (
+            'DEBUG    Deleting pack directory "/opt/stackstorm/packs/     |\n'
+            '|                 | sensu"' + " " * 55 + "|"
         )
+        new_wrap = (
+            "DEBUG    Deleting pack directory" + " " * 29 + "|\n"
+            '|                 | "/opt/stackstorm/packs/sensu"' + " " * 32 + "|"
+        )
+        normalized = content.replace(old_wrap, new_wrap)
+
+        self.assertNotIn("\r", content)
+        self.assertEqual(normalized, expected)
 
     @mock.patch.object(
         httpclient.HTTPClient,
