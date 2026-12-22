@@ -1,0 +1,181 @@
+name: Build Packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      distro:
+        description: 'Target distribution (el10, el9, jammy, noble)'
+        required: true
+        default: 'el10'
+        type: choice
+        options:
+          - el10
+          - el9
+          - jammy
+          - noble
+      run_tests:
+        description: 'Run st2-packages container tests after building'
+        required: true
+        default: true
+        type: boolean
+      pkg_release:
+        description: 'Package release/revision number (ST2PKG_RELEASE)'
+        required: false
+        default: '1'
+        type: string
+      st2_packages_repo:
+        description: 'st2-packages repository URL'
+        required: false
+        default: 'https://github.com/StackStorm/st2-packages'
+        type: string
+      st2_packages_ref:
+        description: 'st2-packages branch/tag'
+        required: false
+        default: 'master'
+        type: string
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-packages:
+    name: 'Build & Test Packages (${{ matrix.distro }})'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        distro: ${{ github.event_name == 'workflow_dispatch' && fromJson(format('["{0}"]', inputs.distro)) || fromJson('["el10"]') }}
+    env:
+      DISTROS: ${{ matrix.distro }}
+      DISTRO: ${{ matrix.distro }}
+      CIRCLE_NODE_INDEX: '0'
+      ST2_PACKAGES_REPO: ${{ inputs.st2_packages_repo || 'https://github.com/StackStorm/st2-packages' }}
+      ST2_PACKAGES_REF: ${{ inputs.st2_packages_ref || 'master' }}
+      ST2_PACKAGES: 'st2'
+      ST2_CHECKOUT: '0'
+      ST2_GITDIR: '/tmp/st2'
+    steps:
+      - name: Checkout st2 repository
+        uses: actions/checkout@v4
+        with:
+          path: st2
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Check Docker & Docker Compose
+        run: |
+          docker --version
+          docker compose version
+
+      - name: Clone and patch st2-packages repository
+        run: |
+          set -x
+          PIP_VERSION=$(grep ^PIP_VERSION st2/Makefile | grep -o '[0-9.]*$')
+          echo "st2 Makefile PIP_VERSION: ${PIP_VERSION}"
+          git clone --depth 1 --branch "${ST2_PACKAGES_REF}" "${ST2_PACKAGES_REPO}" st2-packages
+          cd st2-packages
+          echo "Patch PIP version used by dh_virtualenv"
+          sed -ri "s/^PIP_VERSION .*$/PIP_VERSION = ${PIP_VERSION}/" packages/st2/debian/rules
+          echo "Patch PIP version used by rpm spec"
+          sed -ri "s/%define pipversion .*$/%define pipversion ${PIP_VERSION}/" rpmspec/package_venv.spec
+          sed -ri "s/install pip==[^[:space:]]+/install pip==${PIP_VERSION}/" rpmspec/package_venv.spec
+
+      - name: Initialize packages build environment
+        working-directory: st2-packages
+        run: |
+          set -x
+          export ST2_GITURL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
+          export ST2_GITREV="${GITHUB_REF_NAME}"
+          export CIRCLE_BUILD_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" && "${{ inputs.run_tests }}" != "true" ]]; then
+            export NOTESTS="${DISTRO}"
+          fi
+          .circle/buildenv_st2.sh
+          PKG_RELEASE="${{ inputs.pkg_release || '1' }}"
+          if grep -q '^export ST2PKG_RELEASE=' ~/.buildenv; then
+            sed -i "s/^export ST2PKG_RELEASE=.*/export ST2PKG_RELEASE=${PKG_RELEASE}/" ~/.buildenv
+          else
+            echo "export ST2PKG_RELEASE=${PKG_RELEASE}" >> ~/.buildenv
+          fi
+          cat ~/.buildenv
+
+      - name: Pre Docker cleanup
+        working-directory: st2-packages
+        run: |
+          set -x
+          .circle/docker-compose.sh clean
+          docker rm -v --force st2-packages-vol || true
+          docker volume prune --force
+
+      - name: Copy st2 and st2-packages files to build volume container
+        run: |
+          docker create \
+            -v /root/st2-packages \
+            -v "${ST2_GITDIR}" \
+            -v /root/build \
+            -v /var/log/st2 \
+            -v /root/.cache/pip \
+            -v /tmp/wheelhouse \
+            --name st2-packages-vol \
+            alpine:3.12 /bin/true
+          docker cp st2-packages st2-packages-vol:/root
+          docker cp st2/. "st2-packages-vol:${ST2_GITDIR}"
+          docker run --rm --volumes-from st2-packages-vol alpine:3.12 \
+            chown -R 0:0 /root/st2-packages "${ST2_GITDIR}"
+
+      - name: Pull dependent Docker images
+        working-directory: st2-packages
+        run: |
+          .circle/docker-compose.sh pull "${DISTRO}" || .circle/docker-compose.sh pull "${DISTRO}"
+
+      - name: Build ${{ matrix.distro }} packages
+        working-directory: st2-packages
+        run: |
+          .circle/docker-compose.sh build "${DISTRO}"
+          mkdir -p "${GITHUB_WORKSPACE}/packages/${DISTRO}/log"
+          docker cp st2-packages-vol:/root/build/. "${GITHUB_WORKSPACE}/packages/${DISTRO}"
+          ls -lh "${GITHUB_WORKSPACE}/packages/${DISTRO}"
+
+      - name: Upload built packages artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: st2-packages-${{ matrix.distro }}
+          path: |
+            packages/${{ matrix.distro }}/*.rpm
+            packages/${{ matrix.distro }}/*.deb
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Test ${{ matrix.distro }} packages
+        working-directory: st2-packages
+        run: |
+          .circle/docker-compose.sh test "${DISTRO}"
+
+      - name: Grab st2 service logs
+        if: always()
+        run: |
+          mkdir -p "${GITHUB_WORKSPACE}/packages/${DISTRO}/log"
+          docker cp st2-packages-vol:/var/log/st2 "${GITHUB_WORKSPACE}/packages/${DISTRO}/log/st2" || true
+
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: st2-packages-${{ matrix.distro }}-logs
+          path: packages/${{ matrix.distro }}/log/
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Publish GitHub Release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            packages/${{ matrix.distro }}/*.rpm
+            packages/${{ matrix.distro }}/*.deb
